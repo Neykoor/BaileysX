@@ -252,6 +252,8 @@ await sock.messageScheduler.restore()
 
 `MessageScheduler.schedule()` es síncrono. La persistencia es write-behind y `restore()` recupera los pendientes después de reiniciar. `getStats()` devuelve `{ pending, restored, persistent }`.
 
+Si el envío falla por un error de conexión (códigos 408, 428 o 503), el mensaje se reintenta con espera creciente en vez de descartarse. Se ajusta con `schedulerOptions: { maxAttempts: 3, retryDelayMs: 5000, shouldRetry }`. Cualquier otro error marca el mensaje como `failed` de inmediato.
+
 ### Rate limiting
 
 ```ts
@@ -358,7 +360,7 @@ import {
   RetryQueue
 } from '@neykoor/baileys'
 
-const store = new InMemoryIdempotencyStore()
+const store = new InMemoryIdempotencyStore(Date.now, 10_000)
 const guard = makeIdempotencyGuard({ store })
 
 await guard.runOnce('job:1', async () => doWork())
@@ -368,6 +370,8 @@ sock.useOutgoing(createOutgoingIdempotencyMiddleware({ store }))
 
 await withRetry(() => sendSomething(), { maxAttempts: 5 })
 ```
+
+`InMemoryIdempotencyStore` limpia las claves vencidas y descarta las más antiguas al llegar a `maxEntries` (10 000 por defecto), así que no crece sin límite.
 
 ### Media storage local o S3
 
@@ -410,6 +414,8 @@ await gateway.start()
 ```
 
 `createHttpGateway` expone `/health`, `/metrics`, `/webhook`, `/send` y un dashboard básico. Las rutas de API aceptan `Authorization: Bearer <token>` o `x-api-key`. Sin `token`, `POST /send` responde 403 salvo que pases `allowUnauthenticatedSend: true`; `/send` exige `content-type: application/json`. No se envían cabeceras CORS salvo que definas `corsOrigin`.
+
+`/send` solo acepta media por `http(s)` o `data:`. Las rutas locales y los hosts privados (`localhost`, `10.x`, `192.168.x`, `169.254.x`, etc.) se rechazan con 400; se habilitan con `allowLocalMediaPaths: true` y `allowPrivateMediaHosts: true`. Con `token` definido, tras `maxAuthFailures` intentos fallidos (10 por defecto) desde una misma IP, el gateway responde 429 durante `authFailureWindowMs` (60 s por defecto).
 
 ### Record/replay y socket falso para tests
 
