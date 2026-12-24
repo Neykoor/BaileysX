@@ -26,7 +26,6 @@ export type CommandDefinition = {
 }
 
 export type CommandRouterOptions = {
-	/** One or more command prefixes. Defaults to `/`. */
 	prefix?: string | string[]
 	sendMessage?: (
 		jid: string,
@@ -35,7 +34,6 @@ export type CommandRouterOptions = {
 	) => Promise<unknown>
 	logger?: ILogger
 	now?: () => number
-	/** Stop the incoming middleware chain after a command is handled. */
 	stopOnCommand?: boolean
 }
 
@@ -60,6 +58,19 @@ export const makeCommandRouter = (opts: CommandRouterOptions = {}) => {
 		.sort((a, b) => b.length - a.length)
 	const commands = new Map<string, CommandDefinition>()
 	const cooldowns = new Map<string, number>()
+	const COOLDOWN_PRUNE_THRESHOLD = 1000
+
+	const pruneCooldowns = (current: number) => {
+		if (cooldowns.size < COOLDOWN_PRUNE_THRESHOLD) {
+			return
+		}
+
+		for (const [key, availableAt] of cooldowns) {
+			if (availableAt <= current) {
+				cooldowns.delete(key)
+			}
+		}
+	}
 
 	if (prefixes.length === 0) {
 		throw new Error('at least one non-empty command prefix is required')
@@ -151,6 +162,7 @@ export const makeCommandRouter = (opts: CommandRouterOptions = {}) => {
 				return { handled: false, command: definition.name, reason: 'cooldown' }
 			}
 
+			pruneCooldowns(current)
 			cooldowns.set(key, current + cooldown)
 		}
 
