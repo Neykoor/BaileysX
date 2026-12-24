@@ -12,6 +12,7 @@ export type ScheduledMessage = {
 	status: ScheduledMessageStatus
 	messageId?: string
 	error?: string
+	attempts?: number
 }
 
 export type SendMessageFn = (
@@ -20,12 +21,6 @@ export type SendMessageFn = (
 	options?: MiscMessageGenerationOptions
 ) => Promise<WAMessage | undefined>
 
-/**
- * Durable storage adapter used by `MessageScheduler`.
- *
- * Implementations should keep records after they are sent/failed/cancelled so
- * callers can audit the outbox. `loadPending()` must only return pending rows.
- */
 export type ScheduledMessageStore = {
 	loadPending: () => Promise<ScheduledMessage[]>
 	save: (scheduled: ScheduledMessage) => Promise<void>
@@ -37,10 +32,20 @@ export type ScheduledMessageStore = {
 export type MessageSchedulerOptions = {
 	maxQueue?: number
 	checkInterval?: number
+	maxAttempts?: number
+	retryDelayMs?: number
+	shouldRetry?: (error: unknown) => boolean
 	onSent?: (scheduled: ScheduledMessage, message: WAMessage | undefined) => void
 	onFailed?: (scheduled: ScheduledMessage, error: unknown) => void
 	logger?: { debug: (...args: any[]) => void; warn: (...args: any[]) => void }
 	store?: ScheduledMessageStore
+}
+
+const RETRYABLE_STATUS_CODES = new Set([408, 428, 503])
+
+const defaultShouldRetry = (error: unknown): boolean => {
+	const statusCode = (error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode
+	return statusCode !== undefined && RETRYABLE_STATUS_CODES.has(statusCode)
 }
 
 export class MessageScheduler {
@@ -57,6 +62,9 @@ export class MessageScheduler {
 		this.options = {
 			maxQueue: options.maxQueue ?? 1000,
 			checkInterval: options.checkInterval ?? 1000,
+			maxAttempts: options.maxAttempts ?? 3,
+			retryDelayMs: options.retryDelayMs ?? 5000,
+			shouldRetry: options.shouldRetry ?? defaultShouldRetry,
 			onSent: options.onSent ?? (scheduled => options.logger?.debug({ id: scheduled.id, jid: scheduled.jid }, 'scheduled message sent')),
 			onFailed:
 				options.onFailed ??
@@ -83,12 +91,6 @@ export class MessageScheduler {
 		}
 	}
 
-	/**
-	 * Loads pending messages from the configured store. Safe to call multiple
-	 * times; only the first call performs I/O. `start()` calls this
-	 * automatically, but callers may await it when they need a deterministic
-	 * restore before scheduling more work.
-	 */
 	restore(): Promise<void> {
 		if (!this.options.store || this.restored) {
 			return Promise.resolve()
@@ -230,6 +232,18 @@ export class MessageScheduler {
 						this.options.logger?.warn({ id: scheduled.id, jid: scheduled.jid, callbackError }, 'onSent callback threw')
 					}
 				} catch (error) {
+					scheduled.attempts = (scheduled.attempts ?? 0) + 1
+					if (scheduled.attempts < this.options.maxAttempts && this.options.shouldRetry(error)) {
+						scheduled.scheduledTime = new Date(Date.now() + this.options.retryDelayMs * scheduled.attempts)
+						scheduled.error = (error as Error)?.message ?? String(error)
+						this.options.logger?.warn(
+							{ id: scheduled.id, jid: scheduled.jid, attempts: scheduled.attempts },
+							'scheduled message failed, will retry'
+						)
+						await this.persist('update', scheduled)
+						continue
+					}
+
 					scheduled.status = 'failed'
 					scheduled.error = (error as Error)?.message ?? String(error)
 					try {
