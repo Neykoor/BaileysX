@@ -16,11 +16,8 @@ export type ReconnectOptions = {
 	onMaxAttemptsReached?: () => void
 	onStopped?: (statusCode: number | undefined) => void
 	logger?: ILogger
-	/** Injectable socket factory, useful for deterministic tests. */
 	socketFactory?: (config: UserFacingSocketConfig) => WASocket
-	/** Extra backoff policy. Liveness checking is opt-in via `enableLiveness`. */
 	watchdog?: Omit<ConnectionWatchdogOptions, 'logger'>
-	/** Detect half-open/zombie sockets. Disabled by default. */
 	enableLiveness?: boolean
 }
 
@@ -55,6 +52,9 @@ export const makeResilientSocket = (opts: ReconnectOptions) => {
 
 		sock.ev.on('messages.upsert', () => watchdog.notifyActivity())
 		sock.ev.on('messages.update', () => watchdog.notifyActivity())
+		;(sock as { ws?: { on?: (event: string, listener: () => void) => void } }).ws?.on?.('frame', () =>
+			watchdog.notifyActivity()
+		)
 
 		sock.ev.on('connection.update', update => {
 			const { connection, lastDisconnect } = update
