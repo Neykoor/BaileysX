@@ -1,5 +1,7 @@
 import { timingSafeEqual } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import type { ILogger } from './logger'
 import { createPrometheusExporter, type PrometheusExporter } from './prometheus'
 
@@ -25,9 +27,9 @@ export type HttpGatewayOptions = {
 	dashboard?: boolean
 	prometheus?: boolean
 	maxBodyBytes?: number
-	
+
 	allowUnauthenticatedSend?: boolean
-	
+
 	corsOrigin?: string
 	onWebhook?: (request: WebhookRequest) => unknown | Promise<unknown>
 	logger?: ILogger
@@ -167,8 +169,121 @@ const isJsonContentType = (req: IncomingMessage): boolean => {
 }
 
 
+const MEDIA_KEYS = new Set([
+	'image',
+	'video',
+	'audio',
+	'document',
+	'sticker',
+	'ptv',
+	'thumbnail',
+	'audioFooter',
+	'cover',
+	'data'
+])
+
+const isPrivateAddress = (address: string): boolean => {
+	const value = address.toLowerCase()
+	if (value.startsWith('::ffff:')) {
+		return isPrivateAddress(value.slice(7))
+	}
+
+	if (isIP(value) === 4) {
+		const [a = 0, b = 0] = value.split('.').map(Number)
+		return (
+			a === 0 ||
+			a === 10 ||
+			a === 127 ||
+			(a === 100 && b >= 64 && b <= 127) ||
+			(a === 169 && b === 254) ||
+			(a === 172 && b >= 16 && b <= 31) ||
+			(a === 192 && b === 168)
+		)
+	}
+
+	if (isIP(value) === 6) {
+		return value === '::' || value === '::1' || value.startsWith('fc') || value.startsWith('fd') || /^fe[89ab]/.test(value)
+	}
+
+	return false
+}
+
+const assertPublicHost = async (hostname: string) => {
+	const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+	if (host === 'localhost' || host.endsWith('.localhost')) {
+		throw Object.assign(new Error('media url points to a private host'), { statusCode: 400 })
+	}
+
+	const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true }).catch(() => [])
+	if (addresses.length === 0 || addresses.some(entry => isPrivateAddress(entry.address))) {
+		throw Object.assign(new Error('media url points to a private or unresolvable host'), { statusCode: 400 })
+	}
+}
+
+const validateMediaContent = async (
+	value: unknown,
+	rules: { allowLocalMediaPaths: boolean; allowPrivateMediaHosts: boolean },
+	depth = 0
+): Promise<void> => {
+	if (!value || typeof value !== 'object' || depth > 8) {
+		return
+	}
+
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			await validateMediaContent(item, rules, depth + 1)
+		}
+
+		return
+	}
+
+	for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+		if (MEDIA_KEYS.has(key) && child && typeof child === 'object' && 'url' in child) {
+			const raw = String((child as { url: unknown }).url)
+			if (raw.startsWith('data:')) {
+				continue
+			}
+
+			if (/^https?:\/\//i.test(raw)) {
+				if (!rules.allowPrivateMediaHosts) {
+					await assertPublicHost(new URL(raw).hostname)
+				}
+
+				continue
+			}
+
+			if (!rules.allowLocalMediaPaths) {
+				throw Object.assign(new Error('local media paths are not allowed through the gateway'), { statusCode: 400 })
+			}
+
+			continue
+		}
+
+		await validateMediaContent(child, rules, depth + 1)
+	}
+}
+
 export const createHttpGateway = (opts: HttpGatewayOptions): HttpGateway => {
 	const maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+	const maxAuthFailures = opts.maxAuthFailures ?? 10
+	const authFailureWindowMs = opts.authFailureWindowMs ?? 60_000
+	const authFailures = new Map<string, { count: number; resetAt: number }>()
+	const mediaRules = {
+		allowLocalMediaPaths: opts.allowLocalMediaPaths ?? false,
+		allowPrivateMediaHosts: opts.allowPrivateMediaHosts ?? false
+	}
+
+	const pruneAuthFailures = (current: number) => {
+		if (authFailures.size < 1000) {
+			return
+		}
+
+		for (const [key, entry] of authFailures) {
+			if (entry.resetAt <= current) {
+				authFailures.delete(key)
+			}
+		}
+	}
 	const webhookPath = opts.webhookPath ?? '/webhook'
 	const exporter: PrometheusExporter | undefined =
 		opts.prometheus === false
@@ -201,9 +316,29 @@ export const createHttpGateway = (opts: HttpGatewayOptions): HttpGateway => {
 		const path = url.pathname
 		const isPublicDashboard = path === '/' && opts.dashboard !== false
 
-		if (!isPublicDashboard && !hasValidToken(req, opts.token)) {
-			sendJson(res, 401, { error: 'unauthorized' })
-			return
+		if (!isPublicDashboard && opts.token) {
+			const remote = req.socket.remoteAddress ?? 'unknown'
+			const current = Date.now()
+			const failure = authFailures.get(remote)
+			if (failure && failure.resetAt > current && failure.count >= maxAuthFailures) {
+				res.setHeader('retry-after', String(Math.ceil((failure.resetAt - current) / 1000)))
+				sendJson(res, 429, { error: 'too many failed attempts' })
+				return
+			}
+
+			if (!hasValidToken(req, opts.token)) {
+				pruneAuthFailures(current)
+				if (failure && failure.resetAt > current) {
+					failure.count++
+				} else {
+					authFailures.set(remote, { count: 1, resetAt: current + authFailureWindowMs })
+				}
+
+				sendJson(res, 401, { error: 'unauthorized' })
+				return
+			}
+
+			authFailures.delete(remote)
 		}
 
 		try {
@@ -276,6 +411,7 @@ export const createHttpGateway = (opts: HttpGatewayOptions): HttpGateway => {
 					return
 				}
 
+				await validateMediaContent(body.content, mediaRules)
 				const message = await opts.sock.sendMessage(body.jid, body.content, body.options)
 				sendJson(res, 200, { ok: true, message })
 				return
@@ -296,7 +432,11 @@ export const createHttpGateway = (opts: HttpGatewayOptions): HttpGateway => {
 						? 'invalid JSON body'
 						: statusCode === 413
 							? 'request body too large'
-							: 'internal server error'
+							: statusCode === 400
+								? error instanceof Error
+									? error.message
+									: 'bad request'
+								: 'internal server error'
 				})
 			} else {
 				res.end()
