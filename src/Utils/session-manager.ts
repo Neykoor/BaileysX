@@ -1,18 +1,20 @@
+import { EventEmitter } from 'node:events'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import makeWASocket from '../Socket/index.js'
-import type { AuthenticationState, UserFacingSocketConfig } from '../Types'
+import { type AuthenticationState, DisconnectReason, type UserFacingSocketConfig } from '../Types'
 import { makeResilientSocket, type ReconnectOptions } from './reconnect-manager.js'
 import { useMultiFileAuthState } from './use-multi-file-auth-state.js'
 import { useSqliteAuthState } from './use-sqlite-auth-state.js'
 
 type WASocket = ReturnType<typeof makeWASocket>
 
-export type SessionStatus = 'starting' | 'connected' | 'reconnecting' | 'disconnected' | 'stopped'
+export type SessionStatus = 'starting' | 'connected' | 'reconnecting' | 'disconnected' | 'logged_out' | 'stopped'
 
 export type SessionEntry = {
 	id: string
 	readonly sock: WASocket
+	readonly ev: EventEmitter
 	readonly status: SessionStatus
 	readonly lastSeenAt?: Date
 	readonly lastDisconnect?: unknown
@@ -32,6 +34,7 @@ export type SessionManagerHealth = {
 	starting: number
 	reconnecting: number
 	disconnected: number
+	loggedOut: number
 	sessions: SessionHealth[]
 }
 
@@ -44,14 +47,13 @@ export type SessionAuthStateHandle = {
 export type SessionManagerOptions = {
 	baseAuthDir: string
 	config?: Omit<Partial<UserFacingSocketConfig>, 'auth'>
-	/** Auth persistence backend. Defaults to the existing multi-file layout. */
 	storage?: 'files' | 'sqlite'
-	/** Required to read/write encrypted SQLite auth databases. */
 	passphrase?: string
 	authStateFactory?: (id: string, authDir: string) => Promise<SessionAuthStateHandle>
 	socketFactory?: (config: UserFacingSocketConfig) => WASocket
-	/** Automatically reconnect each session with exponential backoff. */
 	autoReconnect?: boolean
+	onSocket?: (sock: WASocket, id: string) => void
+	onLoggedOut?: (id: string) => void
 	reconnectOptions?: Omit<
 		ReconnectOptions,
 		'config' | 'onSocket' | 'onStopped' | 'onMaxAttemptsReached' | 'logger' | 'socketFactory'
@@ -59,6 +61,8 @@ export type SessionManagerOptions = {
 }
 
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/
+
+const isTerminalStatus = (status: SessionStatus) => status === 'disconnected' || status === 'logged_out'
 
 const assertSafeId = (id: string): void => {
 	if (!id || !SAFE_ID_PATTERN.test(id)) {
@@ -100,7 +104,11 @@ export const makeSessionManager = (opts: SessionManagerOptions) => {
 
 		const existing = sessions.get(id)
 		if (existing) {
-			return existing
+			if (!isTerminalStatus(existing.status)) {
+				return existing
+			}
+
+			await existing.stop()
 		}
 
 		const inflight = pending.get(id)
@@ -117,11 +125,30 @@ export const makeSessionManager = (opts: SessionManagerOptions) => {
 				lastDisconnect: undefined as unknown,
 				stopping: false
 			}
-			const cleanups: Array<() => void> = []
+			const stableEv = new EventEmitter()
+			stableEv.setMaxListeners(0)
+			let detachCurrent: (() => void) | undefined
 			let sock: WASocket
 			let resilient: ReturnType<typeof makeResilientSocket> | undefined
 
+			const markLoggedOut = () => {
+				if (state.status === 'logged_out') {
+					return
+				}
+
+				state.status = 'logged_out'
+				try {
+					opts.onLoggedOut?.(id)
+				} catch (error) {
+					opts.config?.logger?.warn({ error, id }, 'onLoggedOut handler failed')
+				}
+			}
+
 			const attachSocket = (current: WASocket) => {
+				try {
+					detachCurrent?.()
+				} catch {}
+
 				const onCredsUpdate = () => auth.saveCreds()
 				const onActivity = () => {
 					state.lastSeenAt = new Date()
@@ -133,7 +160,12 @@ export const makeSessionManager = (opts: SessionManagerOptions) => {
 						state.status = 'connected'
 						state.lastSeenAt = new Date()
 					} else if (update.connection === 'close' && !state.stopping) {
-						state.status = opts.autoReconnect ? 'reconnecting' : 'disconnected'
+						const statusCode = update.lastDisconnect?.error?.output?.statusCode
+						if (statusCode === DisconnectReason.loggedOut) {
+							markLoggedOut()
+						} else {
+							state.status = opts.autoReconnect ? 'reconnecting' : 'disconnected'
+						}
 					}
 				}
 
@@ -142,12 +174,32 @@ export const makeSessionManager = (opts: SessionManagerOptions) => {
 				current.ev.on('messages.upsert', onActivity)
 				current.ev.on('messages.update', onActivity)
 
-				cleanups.push(() => {
+				let stopForwarding: (() => void) | undefined
+				if (typeof current.ev.process === 'function') {
+					stopForwarding = current.ev.process(events => {
+						for (const name of Object.keys(events)) {
+							try {
+								stableEv.emit(name, (events as Record<string, unknown>)[name])
+							} catch (error) {
+								opts.config?.logger?.warn({ error, id, event: name }, 'session event listener failed')
+							}
+						}
+					})
+				}
+
+				detachCurrent = () => {
 					current.ev.off('creds.update', onCredsUpdate)
 					current.ev.off('connection.update', onConnectionUpdate)
 					current.ev.off('messages.upsert', onActivity)
 					current.ev.off('messages.update', onActivity)
-				})
+					stopForwarding?.()
+				}
+
+				try {
+					opts.onSocket?.(current, id)
+				} catch (error) {
+					opts.config?.logger?.warn({ error, id }, 'onSocket handler failed')
+				}
 			}
 
 			const socketConfig: UserFacingSocketConfig = {
@@ -169,8 +221,14 @@ export const makeSessionManager = (opts: SessionManagerOptions) => {
 
 						attachSocket(current)
 					},
-					onStopped: () => {
-						if (!state.stopping) {
+					onStopped: statusCode => {
+						if (state.stopping) {
+							return
+						}
+
+						if (statusCode === DisconnectReason.loggedOut) {
+							markLoggedOut()
+						} else if (state.status !== 'logged_out') {
 							state.status = 'disconnected'
 						}
 					},
@@ -191,6 +249,9 @@ export const makeSessionManager = (opts: SessionManagerOptions) => {
 				get sock() {
 					return resilient ? resilient.socket : sock
 				},
+				get ev() {
+					return stableEv
+				},
 				get status() {
 					return state.status
 				},
@@ -207,11 +268,10 @@ export const makeSessionManager = (opts: SessionManagerOptions) => {
 
 					state.stopping = true
 					state.status = 'stopped'
-					for (const cleanup of cleanups) {
-						try {
-							cleanup()
-						} catch {}
-					}
+					try {
+						detachCurrent?.()
+					} catch {}
+					stableEv.removeAllListeners()
 
 					try {
 						if (resilient) {
@@ -280,6 +340,7 @@ export const makeSessionManager = (opts: SessionManagerOptions) => {
 			starting: entries.filter(entry => entry.status === 'starting').length,
 			reconnecting: entries.filter(entry => entry.status === 'reconnecting').length,
 			disconnected: entries.filter(entry => entry.status === 'disconnected').length,
+			loggedOut: entries.filter(entry => entry.status === 'logged_out').length,
 			sessions: entries
 		}
 	}
