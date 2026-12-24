@@ -1,7 +1,6 @@
 import type { Middleware, OutgoingMiddleware } from './middleware'
 
 export interface IdempotencyStore {
-	/** Atomically reserve `key`. Returns false when it is already reserved. */
 	tryAcquire: (key: string, ttlMs: number) => Promise<boolean>
 	release: (key: string) => Promise<void>
 }
@@ -20,7 +19,10 @@ export type IdempotencyResult<T> = {
 export class InMemoryIdempotencyStore implements IdempotencyStore {
 	private readonly entries = new Map<string, number>()
 
-	constructor(private readonly now: () => number = Date.now) {}
+	constructor(
+		private readonly now: () => number = Date.now,
+		private readonly maxEntries = 10_000
+	) {}
 
 	async tryAcquire(key: string, ttlMs: number): Promise<boolean> {
 		const current = this.now()
@@ -29,6 +31,18 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
 			return false
 		}
 
+		if (this.entries.size >= this.maxEntries) {
+			this.prune()
+			for (const oldest of this.entries.keys()) {
+				if (this.entries.size < this.maxEntries) {
+					break
+				}
+
+				this.entries.delete(oldest)
+			}
+		}
+
+		this.entries.delete(key)
 		this.entries.set(key, current + Math.max(1, ttlMs))
 		return true
 	}
@@ -84,9 +98,6 @@ export type IncomingDedupeOptions = {
 	key?: (message: { key?: { remoteJid?: string | null; id?: string | null } }) => string | undefined
 }
 
-/**
- * Stops duplicate incoming messages before the remaining middleware runs.
- */
 export const createIncomingDedupeMiddleware = (opts: IncomingDedupeOptions): Middleware => {
 	const ttlMs = opts.ttlMs ?? 24 * 60 * 60 * 1000
 	return async ctx => {
@@ -111,10 +122,6 @@ export type OutgoingIdempotencyOptions = {
 	key?: (ctx: { jid: string; options?: { messageId?: string } }) => string | undefined
 }
 
-/**
- * Cancels an outgoing send when `options.messageId` has already been used.
- * Messages without an explicit id are left untouched.
- */
 export const createOutgoingIdempotencyMiddleware = (opts: OutgoingIdempotencyOptions): OutgoingMiddleware => {
 	const ttlMs = opts.ttlMs ?? 24 * 60 * 60 * 1000
 	return async ctx => {
