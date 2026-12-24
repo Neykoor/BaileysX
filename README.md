@@ -287,6 +287,21 @@ await manager.stop('bot-1')
 await manager.stopAll()
 ```
 
+`entry.ev` es un emisor estable: sigue recibiendo los eventos del socket actual aunque la sesión se reconecte, así que los handlers no se pierden. `entry.sock` cambia en cada reconexión.
+
+```ts
+entry.ev.on('messages.upsert', ({ messages }) => {})
+
+const manager = makeSessionManager({
+  baseAuthDir: './sessions',
+  autoReconnect: true,
+  onSocket: (sock, id) => {},
+  onLoggedOut: id => {}
+})
+```
+
+Estados de sesión: `starting`, `connected`, `reconnecting`, `disconnected`, `logged_out` y `stopped`. Un código 401 deja la sesión en `logged_out` y dispara `onLoggedOut` una sola vez. Si `start(id)` encuentra una sesión en `disconnected` o `logged_out`, la cierra y crea una nueva. `getHealth()` incluye el contador `loggedOut`.
+
 `makeSessionManager` valida los IDs, soporta auth en archivos o SQLite y expone `getHealth()`. `makeResilientSocket` usa `ConnectionWatchdog` para backoff exponencial, códigos terminales y cooldown ante rate limits. La detección de sockets zombie es opt-in con `enableLiveness: true`.
 
 ### Plugins
