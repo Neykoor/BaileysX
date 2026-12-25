@@ -223,7 +223,7 @@ sock.mediaCache.size()
 sock.mediaCache.clear()
 ```
 
-Es un LRU con deduplicación de descargas concurrentes. Se configura con `mediaDownloadCache: { maxItems, maxBytes }` en `makeWASocket`.
+Es un LRU con deduplicación de descargas concurrentes. Las descargas por rango (`startByte`/`endByte`) se cachean aparte de la descarga completa. Se configura con `mediaDownloadCache: { maxItems, maxBytes }` en `makeWASocket`.
 
 Para guardar directo a disco sin cargar todo el archivo en memoria:
 
