@@ -10,7 +10,7 @@
 [![ESM](https://img.shields.io/badge/Module-ESM-yellow)](https://nodejs.org/api/esm.html)
 [![Node](https://img.shields.io/badge/Node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License](https://img.shields.io/badge/License-MIT-blue)](./LICENSE)
-[![Version](https://img.shields.io/badge/Version-8.0.7--rc18-success)](https://www.npmjs.com/package/@neykoor/baileys)
+[![Version](https://img.shields.io/badge/Version-8.0.8--rc19-success)](https://www.npmjs.com/package/@neykoor/baileys)
 
 </div>
 
@@ -186,7 +186,7 @@ await sock.sendMessage(jid, {
 
 El header acepta `text` o media (`image`, `video`, `document`) con `caption`. Si no se pasa ninguno, se lanza un error.
 
-## Capacidades nuevas (8.0.7-rc18)
+## Capacidades nuevas
 
 Todas las APIs son opcionales y compatibles con el uso existente de `makeWASocket`.
 
