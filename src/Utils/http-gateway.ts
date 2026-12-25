@@ -1,7 +1,9 @@
 import { timingSafeEqual } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { isIP } from 'node:net'
+import { BlockList, isIP, type LookupFunction } from 'node:net'
 import type { ILogger } from './logger'
 import { createPrometheusExporter, type PrometheusExporter } from './prometheus'
 
@@ -27,9 +29,12 @@ export type HttpGatewayOptions = {
 	dashboard?: boolean
 	prometheus?: boolean
 	maxBodyBytes?: number
-
+	maxMediaBytes?: number
+	maxAuthFailures?: number
+	authFailureWindowMs?: number
 	allowUnauthenticatedSend?: boolean
-
+	allowLocalMediaPaths?: boolean
+	allowPrivateMediaHosts?: boolean
 	corsOrigin?: string
 	onWebhook?: (request: WebhookRequest) => unknown | Promise<unknown>
 	logger?: ILogger
@@ -43,6 +48,9 @@ export type HttpGateway = {
 }
 
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024
+const DEFAULT_MAX_MEDIA_BYTES = 64 * 1024 * 1024
+const MAX_MEDIA_REDIRECTS = 5
+const MEDIA_TIMEOUT_MS = 30_000
 
 const dashboardHtml = `<!doctype html>
 <html lang="en">
@@ -179,65 +187,133 @@ const MEDIA_KEYS = new Set([
 	'thumbnail',
 	'audioFooter',
 	'cover',
+	'productImage',
 	'data'
 ])
 
+const privateNetworks = new BlockList()
+
+for (const [network, prefix] of [
+	['0.0.0.0', 8],
+	['10.0.0.0', 8],
+	['100.64.0.0', 10],
+	['127.0.0.0', 8],
+	['169.254.0.0', 16],
+	['172.16.0.0', 12],
+	['192.168.0.0', 16],
+	['224.0.0.0', 4],
+	['240.0.0.0', 4]
+] as const) {
+	privateNetworks.addSubnet(network, prefix, 'ipv4')
+}
+
+for (const [network, prefix] of [
+	['::', 128],
+	['::1', 128],
+	['64:ff9b::', 96],
+	['fc00::', 7],
+	['fe80::', 10],
+	['ff00::', 8]
+] as const) {
+	privateNetworks.addSubnet(network, prefix, 'ipv6')
+}
+
 const isPrivateAddress = (address: string): boolean => {
-	const value = address.toLowerCase()
-	if (value.startsWith('::ffff:')) {
-		return isPrivateAddress(value.slice(7))
-	}
-
-	if (isIP(value) === 4) {
-		const [a = 0, b = 0] = value.split('.').map(Number)
-		return (
-			a === 0 ||
-			a === 10 ||
-			a === 127 ||
-			(a === 100 && b >= 64 && b <= 127) ||
-			(a === 169 && b === 254) ||
-			(a === 172 && b >= 16 && b <= 31) ||
-			(a === 192 && b === 168)
-		)
-	}
-
-	if (isIP(value) === 6) {
-		return value === '::' || value === '::1' || value.startsWith('fc') || value.startsWith('fd') || /^fe[89ab]/.test(value)
-	}
-
-	return false
+	const family = isIP(address)
+	return family === 0 || privateNetworks.check(address, family === 6 ? 'ipv6' : 'ipv4')
 }
 
-const assertPublicHost = async (hostname: string) => {
-	const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
-	if (host === 'localhost' || host.endsWith('.localhost')) {
-		throw Object.assign(new Error('media url points to a private host'), { statusCode: 400 })
-	}
+const mediaError = (message: string) => Object.assign(new Error(message), { statusCode: 400 })
 
-	const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true }).catch(() => [])
-	if (addresses.length === 0 || addresses.some(entry => isPrivateAddress(entry.address))) {
-		throw Object.assign(new Error('media url points to a private or unresolvable host'), { statusCode: 400 })
-	}
+const publicLookup: LookupFunction = (hostname, options, callback) => {
+	lookup(hostname, { all: true, family: options.family }).then(
+		addresses => {
+			const first = addresses[0]
+			if (!first || addresses.some(entry => isPrivateAddress(entry.address))) {
+				callback(mediaError('media url points to a private or unresolvable host'), '')
+			} else if (options.all) {
+				callback(null, addresses)
+			} else {
+				callback(null, first.address, first.family)
+			}
+		},
+		() => callback(mediaError('media url points to a private or unresolvable host'), '')
+	)
 }
 
-const validateMediaContent = async (
-	value: unknown,
-	rules: { allowLocalMediaPaths: boolean; allowPrivateMediaHosts: boolean },
-	depth = 0
-): Promise<void> => {
-	if (!value || typeof value !== 'object' || depth > 8) {
-		return
-	}
-
-	if (Array.isArray(value)) {
-		for (const item of value) {
-			await validateMediaContent(item, rules, depth + 1)
+const downloadPublicMedia = (raw: string, maxBytes: number, signal: AbortSignal, redirects = 0): Promise<Buffer> =>
+	new Promise((resolve, reject) => {
+		const url = new URL(raw)
+		if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+			reject(mediaError('media url must use http or https'))
+			return
 		}
 
+		const host = url.hostname.replace(/^\[|\]$/g, '')
+		if (isIP(host) && isPrivateAddress(host)) {
+			reject(mediaError('media url points to a private host'))
+			return
+		}
+
+		const fail = (error: Error) =>
+			reject('statusCode' in error ? error : mediaError('could not download media'))
+		const send = url.protocol === 'https:' ? httpsRequest : httpRequest
+		const request = send(url, { lookup: publicLookup, signal, agent: false }, response => {
+			const status = response.statusCode ?? 0
+			const { location } = response.headers
+			if (status >= 300 && status < 400 && location) {
+				response.destroy()
+				if (redirects >= MAX_MEDIA_REDIRECTS) {
+					reject(mediaError('too many media redirects'))
+					return
+				}
+
+				downloadPublicMedia(new URL(location, url).toString(), maxBytes, signal, redirects + 1).then(resolve, fail)
+				return
+			}
+
+			if (status < 200 || status >= 300) {
+				response.destroy()
+				reject(mediaError('could not download media'))
+				return
+			}
+
+			const chunks: Buffer[] = []
+			let size = 0
+			response.on('data', (chunk: Buffer) => {
+				size += chunk.length
+				if (size > maxBytes) {
+					reject(mediaError('media is too large'))
+					response.destroy()
+					return
+				}
+
+				chunks.push(chunk)
+			})
+			response.on('end', () => resolve(Buffer.concat(chunks)))
+			response.on('error', fail)
+		})
+		request.on('error', fail)
+		request.end()
+	})
+
+type MediaRules = {
+	allowLocalMediaPaths: boolean
+	allowPrivateMediaHosts: boolean
+	remainingBytes: number
+}
+
+const prepareMediaContent = async (value: unknown, rules: MediaRules, depth = 0): Promise<void> => {
+	if (!value || typeof value !== 'object') {
 		return
 	}
 
-	for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+	if (depth > 8) {
+		throw mediaError('content is nested too deeply')
+	}
+
+	const record = value as Record<string, unknown>
+	for (const [key, child] of Object.entries(record)) {
 		if (MEDIA_KEYS.has(key) && child && typeof child === 'object' && 'url' in child) {
 			const raw = String((child as { url: unknown }).url)
 			if (raw.startsWith('data:')) {
@@ -246,20 +322,22 @@ const validateMediaContent = async (
 
 			if (/^https?:\/\//i.test(raw)) {
 				if (!rules.allowPrivateMediaHosts) {
-					await assertPublicHost(new URL(raw).hostname)
+					const media = await downloadPublicMedia(raw, rules.remainingBytes, AbortSignal.timeout(MEDIA_TIMEOUT_MS))
+					rules.remainingBytes -= media.length
+					record[key] = media
 				}
 
 				continue
 			}
 
 			if (!rules.allowLocalMediaPaths) {
-				throw Object.assign(new Error('local media paths are not allowed through the gateway'), { statusCode: 400 })
+				throw mediaError('local media paths are not allowed through the gateway')
 			}
 
 			continue
 		}
 
-		await validateMediaContent(child, rules, depth + 1)
+		await prepareMediaContent(child, rules, depth + 1)
 	}
 }
 
@@ -268,10 +346,6 @@ export const createHttpGateway = (opts: HttpGatewayOptions): HttpGateway => {
 	const maxAuthFailures = opts.maxAuthFailures ?? 10
 	const authFailureWindowMs = opts.authFailureWindowMs ?? 60_000
 	const authFailures = new Map<string, { count: number; resetAt: number }>()
-	const mediaRules = {
-		allowLocalMediaPaths: opts.allowLocalMediaPaths ?? false,
-		allowPrivateMediaHosts: opts.allowPrivateMediaHosts ?? false
-	}
 
 	const pruneAuthFailures = (current: number) => {
 		if (authFailures.size < 1000) {
@@ -411,7 +485,11 @@ export const createHttpGateway = (opts: HttpGatewayOptions): HttpGateway => {
 					return
 				}
 
-				await validateMediaContent(body.content, mediaRules)
+				await prepareMediaContent(body.content, {
+					allowLocalMediaPaths: opts.allowLocalMediaPaths ?? false,
+					allowPrivateMediaHosts: opts.allowPrivateMediaHosts ?? false,
+					remainingBytes: opts.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES
+				})
 				const message = await opts.sock.sendMessage(body.jid, body.content, body.options)
 				sendJson(res, 200, { ok: true, message })
 				return
