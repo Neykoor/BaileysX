@@ -31,6 +31,7 @@ export const makeSendQueue = (sock: any, opts: SendQueueOptions = {}) => {
 	const active = new Set<string>()
 	let running = 0
 	let stopped = false
+	let wake: NodeJS.Timeout | undefined
 
 	const genId = () => Math.random().toString(36).slice(2) + Date.now().toString(36)
 
@@ -71,7 +72,12 @@ export const makeSendQueue = (sock: any, opts: SendQueueOptions = {}) => {
 		}
 		if (queue.some(t => t.nextAt > now)) {
 			const next = queue.reduce((a, b) => (a.nextAt < b.nextAt ? a : b)).nextAt
-			setTimeout(tick, Math.max(50, next - now)).unref?.()
+			if (wake) clearTimeout(wake)
+			wake = setTimeout(() => {
+				wake = undefined
+				void tick()
+			}, Math.max(50, next - now))
+			wake.unref?.()
 		}
 	}
 
@@ -80,9 +86,9 @@ export const makeSendQueue = (sock: any, opts: SendQueueOptions = {}) => {
 			task.attempts++
 			const res = await sock.sendMessage(task.jid, task.content, task.options)
 			active.delete(task.id)
-			running--
 			task.resolve(res)
 			await delay(minDelayMs)
+			running--
 			void tick()
 		} catch (err) {
 			active.delete(task.id)
@@ -104,6 +110,10 @@ export const makeSendQueue = (sock: any, opts: SendQueueOptions = {}) => {
 	const stop = () => {
 		if (stopped) return
 		stopped = true
+		if (wake) {
+			clearTimeout(wake)
+			wake = undefined
+		}
 		const pending = queue.splice(0, queue.length)
 		for (const task of pending) {
 			task.reject(new Error('send queue stopped'))
