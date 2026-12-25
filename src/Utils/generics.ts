@@ -2,7 +2,7 @@ import { Boom } from '@neykoor/boom'
 import { createHash, randomBytes } from 'crypto'
 import type Long from 'long'
 import { proto } from '../../WAProto/index.js'
-const baileysVersion = [2, 3000, 1044006379]
+import { WA_VERSION } from '../Defaults/version'
 import type {
 	BaileysEventEmitter,
 	BaileysEventMap,
@@ -256,7 +256,7 @@ export const fetchLatestWaWebVersion = async (options: RequestInit = {}) => {
 
 		if (!match?.[1]) {
 			return {
-				version: baileysVersion as WAVersion,
+				version: WA_VERSION as WAVersion,
 				isLatest: false,
 				error: {
 					message: 'Could not find client revision in the fetched content'
@@ -272,7 +272,7 @@ export const fetchLatestWaWebVersion = async (options: RequestInit = {}) => {
 		}
 	} catch (error) {
 		return {
-			version: baileysVersion as WAVersion,
+			version: WA_VERSION as WAVersion,
 			isLatest: false,
 			error
 		}
