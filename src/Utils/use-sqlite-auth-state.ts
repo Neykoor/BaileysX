@@ -17,10 +17,6 @@ export type SqliteAuthStateOptions = (
 			database: SqliteDatabase
 	  }
 ) & {
-	/**
-	 * Encrypts credentials and signal keys at rest with AES-256-GCM. The key is
-	 * derived with scrypt from this passphrase and a random per-database salt.
-	 */
 	passphrase?: string
 }
 
@@ -28,9 +24,7 @@ export type SqliteAuthState = {
 	state: AuthenticationState
 	saveCreds: () => void
 	close: () => void
-	/** Creates a consistent backup. Encrypted databases remain encrypted. */
 	backupTo: (path: string) => void
-	/** Re-encrypts every credential and signal key with a new passphrase. */
 	rekey: (newPassphrase: string) => void
 }
 
@@ -47,6 +41,8 @@ async function loadInfinitySqlite(): Promise<typeof DatabaseCtor> {
 		throw helpful
 	}
 }
+
+const SQLITE_ID_CHUNK = 500
 
 const CREDS_ROW_KEY = '__creds__'
 const SALT_META_KEY = 'encryption_salt'
@@ -159,8 +155,6 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 
 	const decryptWithKey = (value: string, key: Buffer | undefined): string => {
 		if (!isEncrypted(value)) {
-			// Legacy plaintext databases are read as-is. If a passphrase is
-			// configured, migrateEncryption() upgrades them in place below.
 			return value
 		}
 
@@ -257,9 +251,11 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 						return data
 					}
 
-					const rows = getKeyBatchSelect(ids.length).all(type, ...ids)
-					for (const row of rows) {
-						parseRow(row.id, row.value)
+					for (let i = 0; i < ids.length; i += SQLITE_ID_CHUNK) {
+						const slice = ids.slice(i, i + SQLITE_ID_CHUNK)
+						for (const row of getKeyBatchSelect(slice.length).all(type, ...slice)) {
+							parseRow(row.id, row.value)
+						}
 					}
 
 					return data
