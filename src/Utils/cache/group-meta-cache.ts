@@ -16,6 +16,17 @@ export const makeGroupMetaCache = (opts: GroupMetaCacheOptions) => {
 	const map = new Map<string, { meta: GroupMetadata; exp: number }>()
 	const inflight = new Map<string, Promise<GroupMetadata>>()
 
+	const evict = () => {
+		while (map.size > max) {
+			const first = map.keys().next().value
+			if (first === undefined) {
+				return
+			}
+
+			map.delete(first)
+		}
+	}
+
 	const get = async (jid: string, force = false) => {
 		if (!force) {
 			const c = map.get(jid)
@@ -26,11 +37,9 @@ export const makeGroupMetaCache = (opts: GroupMetaCacheOptions) => {
 		const np = opts
 			.fetch(jid)
 			.then(m => {
+				map.delete(jid)
 				map.set(jid, { meta: m, exp: Date.now() + ttlMs })
-				if (map.size > max) {
-					const first = map.keys().next().value
-					if (first) map.delete(first)
-				}
+				evict()
 				inflight.delete(jid)
 				return m
 			})
@@ -44,7 +53,9 @@ export const makeGroupMetaCache = (opts: GroupMetaCacheOptions) => {
 	}
 
 	const set = (jid: string, meta: GroupMetadata) => {
+		map.delete(jid)
 		map.set(jid, { meta, exp: Date.now() + ttlMs })
+		evict()
 	}
 
 	const invalidate = (jid: string) => {
