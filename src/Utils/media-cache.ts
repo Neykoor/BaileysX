@@ -9,7 +9,6 @@ export type MediaCacheOptions = {
 	maxBytes?: number
 	reuploadRequest?: (msg: WAMessage) => Promise<WAMessage>
 	logger?: ILogger
-	/** Injectable downloader, mainly useful for deterministic tests. */
 	downloadMedia?: typeof downloadMediaMessage
 }
 
@@ -32,6 +31,9 @@ const getMediaHash = (message: WAMessage): string | undefined => {
 	return Buffer.from(media.fileSha256).toString('base64')
 }
 
+const getCacheKey = (hash: string, options: MediaDownloadOptions = {}): string =>
+	options.startByte || options.endByte ? `${hash}:${options.startByte ?? ''}-${options.endByte ?? ''}` : hash
+
 export const makeMediaCache = (opts: MediaCacheOptions = {}) => {
 	const cache = new LRUCache<string, Buffer>({
 		max: opts.maxItems ?? 200,
@@ -51,12 +53,13 @@ export const makeMediaCache = (opts: MediaCacheOptions = {}) => {
 			})
 		}
 
-		const cached = cache.get(hash)
+		const cacheKey = getCacheKey(hash, options)
+		const cached = cache.get(cacheKey)
 		if (cached) {
 			return cached
 		}
 
-		const running = inflight.get(hash)
+		const running = inflight.get(cacheKey)
 		if (running) {
 			return running
 		}
@@ -66,16 +69,16 @@ export const makeMediaCache = (opts: MediaCacheOptions = {}) => {
 			logger: opts.logger || ({ info: () => undefined, debug: () => undefined } as unknown as ILogger)
 		})
 			.then(buf => {
-				cache.set(hash, buf)
-				inflight.delete(hash)
+				cache.set(cacheKey, buf)
+				inflight.delete(cacheKey)
 				return buf
 			})
 			.catch(err => {
-				inflight.delete(hash)
+				inflight.delete(cacheKey)
 				throw err
 			})
 
-		inflight.set(hash, promise)
+		inflight.set(cacheKey, promise)
 		return promise
 	}
 
