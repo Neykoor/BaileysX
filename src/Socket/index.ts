@@ -45,7 +45,8 @@ const makeWASocket = (config: UserFacingSocketConfig) => {
 		retries: sock.messageRetryManager?.getStatistics?.(),
 		scheduler: sock.messageScheduler?.getStats?.(),
 		mediaCache: {
-			size: mediaCache.size()
+			size: mediaCache.size(),
+			bytes: mediaCache.bytes()
 		}
 	})
 
