@@ -54,10 +54,6 @@ const metric = (
 	lines.push(`${name}${labelText} ${numeric}`)
 }
 
-/**
- * Formats the built-in socket counters as Prometheus text exposition format.
- * No external metrics library is required.
- */
 export const renderPrometheusMetrics = (
 	metrics: Record<string, unknown>,
 	prefix = 'baileysx'
@@ -88,6 +84,16 @@ export const renderPrometheusMetrics = (
 		for (const state of states) {
 			lines.push(`${p}_connection_state{state="${state}"} ${metrics.connection === state ? 1 : 0}`)
 		}
+	}
+
+	const retries = metrics.retries as Record<string, unknown> | undefined
+	if (retries) {
+		metric(lines, `${p}_retries_total`, 'Message retry requests received.', retries.totalRetries, 'counter')
+		metric(lines, `${p}_retries_successful_total`, 'Message retries that succeeded.', retries.successfulRetries, 'counter')
+		metric(lines, `${p}_retries_failed_total`, 'Message retries that failed.', retries.failedRetries, 'counter')
+		metric(lines, `${p}_retries_media_total`, 'Media retry requests.', retries.mediaRetries, 'counter')
+		metric(lines, `${p}_session_recreations_total`, 'Signal sessions recreated after retries.', retries.sessionRecreations, 'counter')
+		metric(lines, `${p}_phone_requests_total`, 'Placeholder resend requests sent to the phone.', retries.phoneRequests, 'counter')
 	}
 
 	const scheduler = metrics.scheduler as Record<string, unknown> | undefined
