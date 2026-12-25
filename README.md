@@ -131,6 +131,10 @@ const pgAuth = await usePostgresAuthState({ client: pool, table: 'wa_auth' })
 
 También se exportan `makeRedisAuthStorage` y `makePostgresAuthStorage` para construir el storage manualmente.
 
+Los adaptadores de Postgres crean sus tablas la primera vez que se usan y reintentan si la base no estaba disponible al arrancar. Las escrituras de claves se agrupan en una sola sentencia `INSERT ... ON CONFLICT` por lote, y el store de idempotencia borra cada minuto las claves vencidas.
+
+Los helpers de grupo de `makeBotRouter` (`getGroupAdmins`, `isGroupAdmin`, `getParticipant`, etc.) comparan contra `id`, `lid` y `phoneNumber` de cada participante, así que detectan admins tanto en grupos con direcciones LID como con número.
+
 ## Store y búsqueda en SQLite
 
 ```ts
