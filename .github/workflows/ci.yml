@@ -23,4 +23,4 @@ jobs:
       - run: npm run build
       - run: npx tsc --noEmit
       - run: npm run test:unit
-      - run: npm run smoke:signal || true
+      - run: npm run smoke:signal
