@@ -1,10 +1,10 @@
+import { WA_VERSION } from './version'
 import { proto } from '../../WAProto/index.js'
 import { makeLibSignalRepository } from '../Signal/libsignal'
 import type { AuthenticationState, SocketConfig, WAVersion } from '../Types'
 import { Browsers } from '../Utils/browser-utils'
 import logger from '../Utils/logger'
 
-const version = [2, 3000, 1052559453]
 
 export const UNAUTHORIZED_CODES = [401, 403, 419]
 
@@ -57,7 +57,7 @@ export const DEFAULT_CACHE_TTLS = {
 }
 
 export const DEFAULT_CONNECTION_CONFIG: SocketConfig = {
-	version: version as WAVersion,
+	version: WA_VERSION as WAVersion,
 	syncWaWebVersion: true,
 	browser: Browsers.macOS('Chrome'),
 	waWebSocketUrl: 'wss://web.whatsapp.com/ws/chat',
