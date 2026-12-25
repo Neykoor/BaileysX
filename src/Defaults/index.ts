@@ -92,6 +92,7 @@ export const DEFAULT_CONNECTION_CONFIG: SocketConfig = {
 	getMessage: async () => undefined,
 	cachedGroupMetadata: async () => undefined,
 	groupCacheTTL: 5 * 60 * 1000,
+	groupCacheMax: 500,
 	refreshGroupOnParticipantsUpdate: true,
 	newsletterMetadataCacheTtlMs: 5 * 60 * 1000,
 	newsletterMetadataCacheMaxSize: 256,
