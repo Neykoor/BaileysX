@@ -408,7 +408,11 @@ const tenants = makeTenantManager({
 
 const exporter = createPrometheusExporter({ sock })
 exporter.render()
+```
 
+Además de los contadores de mensajes y conexión, el exportador publica `baileysx_media_cache_bytes` y las métricas de reintentos (`baileysx_retries_total`, `baileysx_retries_failed_total`, `baileysx_session_recreations_total`, entre otras).
+
+```ts
 const gateway = createHttpGateway({ sock, port: 3000, token: process.env.API_TOKEN })
 await gateway.start()
 ```
