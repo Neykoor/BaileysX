@@ -44,11 +44,6 @@ const assertTenantId = (tenantId: string): void => {
 	}
 }
 
-/**
- * Multi-tenant wrapper around `makeSessionManager`. Each tenant gets an
- * isolated auth directory, its own session limit and an optional outgoing
- * message quota.
- */
 export const makeTenantManager = (opts: TenantManagerOptions) => {
 	const {
 		baseAuthDir,
@@ -60,6 +55,19 @@ export const makeTenantManager = (opts: TenantManagerOptions) => {
 	} = opts
 	const managers = new Map<string, SessionManager>()
 	const quotas = new Map<string, TokenBucket>()
+	const starting = new Map<string, Set<string>>()
+
+	const safeAudit = async (event: Parameters<AuditLog['record']>[0]) => {
+		if (!audit) {
+			return
+		}
+
+		try {
+			await audit.record(event)
+		} catch (error) {
+			sessionOptions.config?.logger?.warn({ error, action: event.action }, 'audit sink failed')
+		}
+	}
 
 	const limitsFor = (tenantId: string): TenantLimits =>
 		typeof limits === 'function' ? limits(tenantId) : (limits ?? {})
@@ -109,24 +117,34 @@ export const makeTenantManager = (opts: TenantManagerOptions) => {
 	): Promise<SessionEntry> => {
 		const manager = getManager(tenantId)
 		const maxSessions = limitsFor(tenantId).maxSessions
-		if (maxSessions !== undefined && manager.list().length >= maxSessions) {
-			const error = new Error(`tenant "${tenantId}" reached its session limit (${maxSessions})`)
-			await audit?.record({
-				action: 'session.start',
-				tenantId,
-				sessionId,
-				outcome: 'failure',
-				metadata: { error: error.message }
-			})
-			throw error
+		let held = starting.get(tenantId)
+		if (!held) {
+			held = new Set<string>()
+			starting.set(tenantId, held)
 		}
 
+		if (maxSessions !== undefined && !manager.get(sessionId)) {
+			const active = new Set([...manager.list(), ...held])
+			if (!active.has(sessionId) && active.size >= maxSessions) {
+				const error = new Error(`tenant "${tenantId}" reached its session limit (${maxSessions})`)
+				await safeAudit({
+					action: 'session.start',
+					tenantId,
+					sessionId,
+					outcome: 'failure',
+					metadata: { error: error.message }
+				})
+				throw error
+			}
+		}
+
+		held.add(sessionId)
 		try {
 			const entry = await manager.start(sessionId, overrideConfig)
-			await audit?.record({ action: 'session.start', tenantId, sessionId, outcome: 'success' })
+			await safeAudit({ action: 'session.start', tenantId, sessionId, outcome: 'success' })
 			return entry
 		} catch (error) {
-			await audit?.record({
+			await safeAudit({
 				action: 'session.start',
 				tenantId,
 				sessionId,
@@ -134,6 +152,8 @@ export const makeTenantManager = (opts: TenantManagerOptions) => {
 				metadata: { error: error instanceof Error ? error.message : String(error) }
 			})
 			throw error
+		} finally {
+			held.delete(sessionId)
 		}
 	}
 
@@ -145,9 +165,9 @@ export const makeTenantManager = (opts: TenantManagerOptions) => {
 
 		try {
 			await manager.stop(sessionId)
-			await audit?.record({ action: 'session.stop', tenantId, sessionId, outcome: 'success' })
+			await safeAudit({ action: 'session.stop', tenantId, sessionId, outcome: 'success' })
 		} catch (error) {
-			await audit?.record({
+			await safeAudit({
 				action: 'session.stop',
 				tenantId,
 				sessionId,
@@ -165,6 +185,7 @@ export const makeTenantManager = (opts: TenantManagerOptions) => {
 				await manager.stopAll()
 				managers.delete(tenantId)
 				quotas.delete(tenantId)
+				starting.delete(tenantId)
 			}
 			return
 		}
@@ -196,18 +217,11 @@ export const makeTenantManager = (opts: TenantManagerOptions) => {
 			await quota.acquire()
 		}
 
+		let result: unknown
 		try {
-			const result = await entry.sock.sendMessage(jid, content, options)
-			await audit?.record({
-				action: 'message.send',
-				tenantId,
-				sessionId,
-				outcome: 'success',
-				metadata: { jid }
-			})
-			return result
+			result = await entry.sock.sendMessage(jid, content, options)
 		} catch (error) {
-			await audit?.record({
+			await safeAudit({
 				action: 'message.send',
 				tenantId,
 				sessionId,
@@ -216,6 +230,15 @@ export const makeTenantManager = (opts: TenantManagerOptions) => {
 			})
 			throw error
 		}
+
+		await safeAudit({
+			action: 'message.send',
+			tenantId,
+			sessionId,
+			outcome: 'success',
+			metadata: { jid }
+		})
+		return result
 	}
 
 	const list = (tenantId?: string): TenantInfo[] => {
