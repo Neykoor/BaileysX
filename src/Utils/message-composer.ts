@@ -160,8 +160,6 @@ const CODE_HIGHLIGHT_NAME: Record<number, string> = {
 	[CodeHighlightType.COMMENT]: 'COMMENT'
 }
 
-// Espejo del "unified response" que arma el propio WhatsApp para renderizar tablas/código en mensajes
-// de bots AI (Meta AI). submessages solo no basta en algunos clientes; esto rellena unifiedResponse.data.
 export const buildUnifiedResponse = (submessages: proto.IAIRichResponseSubMessage[], uuid?: string) => ({
 	response_id: uuid || randomUUID(),
 	sections: submessages.map(submessage => {
@@ -517,9 +515,7 @@ export type RichHtmlOptions = {
 	wrapped?: boolean
 }
 
-const RICH_HTML_BASE_URL = 'https://astabot.hidenplay.net'
 const RICH_HTML_TRUSTED_SOURCES = [
-	'astabot.hidenplay.net',
 	'cdn.tailwindcss.com',
 	'fonts.googleapis.com',
 	'fonts.gstatic.com'
@@ -558,7 +554,7 @@ export const buildRichHtmlUnifiedResponse = (title: string, html: string, option
 										primitive: {
 											__typename: 'GenAIaeacdsnwHtmlPrimitive',
 											payload: html,
-											url: options.baseUrl || RICH_HTML_BASE_URL,
+											url: options.baseUrl || '',
 											trusted_sources: [
 												...new Set([...RICH_HTML_TRUSTED_SOURCES, ...(options.trustedSources || [])])
 											]
