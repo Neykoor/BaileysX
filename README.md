@@ -356,6 +356,29 @@ sock.use(router.middleware())
 
 Soporta aliases, permisos, cooldowns y `stopOnCommand`.
 
+### Router y cola de envío para bots
+
+`makeBotRouter` es un router más simple, pensado para bots con permisos de grupo. `handle()` procesa todos los mensajes de un `messages.upsert`, no solo el primero, e ignora los lotes que no sean `notify`. Si `getGroupAdmins` o `getGroupSuperAdmins` fallan, el error se registra y el remitente se trata como no admin.
+
+```ts
+import { makeBotRouter, makeSendQueue } from '@neykoor/baileys'
+
+const router = makeBotRouter({
+  prefix: '.',
+  owners: ['5215500000000@s.whatsapp.net'],
+  getGroupAdmins: async jid => admins(jid)
+})
+
+router.register({ name: 'ping', exec: ctx => ctx.reply({ text: 'pong' }) })
+
+sock.ev.on('messages.upsert', ev => router.handle({ ...ev, sock }))
+
+const queue = makeSendQueue(sock, { concurrency: 2, minDelayMs: 250 })
+await queue.enqueue(jid, { text: 'hola' })
+```
+
+`makeSendQueue` mantiene cada slot ocupado durante `minDelayMs` después de un envío, así que ese valor sí limita el ritmo.
+
 ### Idempotencia y reintentos
 
 ```ts
