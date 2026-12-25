@@ -56,11 +56,8 @@ export type SocketConfig = {
 	markOnlineOnConnect: boolean
 	countryCode: string
 	mediaCache?: CacheStore
-	/** Options for the built-in `sock.downloadMedia()` LRU cache. */
 	mediaDownloadCache?: Omit<MediaCacheOptions, 'logger' | 'reuploadRequest'>
-	/** Optional durable outbox for `sock.scheduleMessage()`. */
 	scheduledMessageStore?: ScheduledMessageStore
-	/** Scheduler tuning. The store and logger are provided by the socket. */
 	schedulerOptions?: Omit<MessageSchedulerOptions, 'logger' | 'store'>
 	msgRetryCounterCache?: CacheStore
 	userDevicesCache?: PossiblyExtendedCacheStore
@@ -88,6 +85,7 @@ export type SocketConfig = {
 	getMessage: (key: WAMessageKey) => Promise<proto.IMessage | undefined>
 	cachedGroupMetadata: (jid: string) => Promise<GroupMetadata | undefined>
 	groupCacheTTL: number
+	groupCacheMax: number
 	refreshGroupOnParticipantsUpdate: boolean
 	newsletterMetadataCacheTtlMs: number
 	newsletterMetadataCacheMaxSize: number
