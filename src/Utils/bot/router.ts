@@ -47,6 +47,19 @@ export const makeBotRouter = (opts: BotRouterOpts = {}) => {
 	)
 	const cmds = new Map<string, BotCommand>()
 	const cd = new Map<string, number>()
+	const COOLDOWN_PRUNE_THRESHOLD = 1000
+
+	const pruneCooldowns = (current: number) => {
+		if (cd.size < COOLDOWN_PRUNE_THRESHOLD) {
+			return
+		}
+
+		for (const [key, until] of cd) {
+			if (until <= current) {
+				cd.delete(key)
+			}
+		}
+	}
 
 	const register = (c: BotCommand) => {
 		const name = c.name.toLowerCase()
@@ -64,8 +77,7 @@ export const makeBotRouter = (opts: BotRouterOpts = {}) => {
 
 	const list = () => [...new Set(cmds.values())]
 
-	const handle = async (ev: any) => {
-		const raw = ev?.messages?.[0] || ev
+	const handleOne = async (ev: any, raw: any) => {
 		const pluginCtx = raw?.message?.key ? raw : undefined
 		const m = pluginCtx?.message ?? raw
 		const content = m?.message
@@ -101,10 +113,18 @@ export const makeBotRouter = (opts: BotRouterOpts = {}) => {
 
 		let isAdmin = false, isSuperAdmin = false
 		if (isGroup && jid) {
-			const admins = ((await opts.getGroupAdmins?.(jid)) || []).map(a => normalizeJid(a) ?? a)
-			const supers = ((await opts.getGroupSuperAdmins?.(jid)) || []).map(a => normalizeJid(a) ?? a)
-			isAdmin = admins.includes(sender)
-			isSuperAdmin = supers.includes(sender)
+			try {
+				const [rawAdmins, rawSupers] = await Promise.all([
+					opts.getGroupAdmins?.(jid),
+					opts.getGroupSuperAdmins?.(jid)
+				])
+				const admins = (rawAdmins || []).map(a => normalizeJid(a) ?? a)
+				const supers = (rawSupers || []).map(a => normalizeJid(a) ?? a)
+				isAdmin = admins.includes(sender)
+				isSuperAdmin = supers.includes(sender)
+			} catch (err) {
+				opts.logger?.error?.({ err, jid, cmd: c.name }, 'failed to resolve group admins')
+			}
 		}
 
 		const isOwner = typeof sender === 'string' && owners.has(sender)
@@ -115,8 +135,11 @@ export const makeBotRouter = (opts: BotRouterOpts = {}) => {
 		const key = `${jid}:${sender}:${c.name}`
 		const now = Date.now()
 		const last = cd.get(key)
-		if (c.cooldownMs && typeof last === 'number' && now - last < c.cooldownMs) return true
-		if (c.cooldownMs) cd.set(key, now)
+		if (c.cooldownMs && typeof last === 'number' && now < last) return true
+		if (c.cooldownMs) {
+			pruneCooldowns(now)
+			cd.set(key, now + c.cooldownMs)
+		}
 
 		const sock =
 			ev?.sock || pluginCtx?.sock || (typeof ev?.sendMessage === 'function' ? ev : undefined)
@@ -147,6 +170,25 @@ export const makeBotRouter = (opts: BotRouterOpts = {}) => {
 			opts.logger?.error?.({ err, cmd: c.name }, 'bot command error')
 		}
 		return true
+	}
+
+	const handle = async (ev: any) => {
+		if (Array.isArray(ev?.messages)) {
+			if (ev.type && ev.type !== 'notify') {
+				return false
+			}
+
+			let handled = false
+			for (const message of ev.messages) {
+				if (await handleOne(ev, message)) {
+					handled = true
+				}
+			}
+
+			return handled
+		}
+
+		return handleOne(ev, ev)
 	}
 
 	return { register, list, handle, commands: cmds }
