@@ -26,9 +26,6 @@ export const retryDelay = (
 	return Math.min(maxDelayMs, Math.round(exponential * (0.5 + Math.random() * 0.5)))
 }
 
-/**
- * Runs `fn` with exponential backoff. The first call is attempt 1.
- */
 export const withRetry = async <T>(
 	fn: (attempt: number) => Promise<T>,
 	opts: RetryOptions = {}
@@ -76,10 +73,6 @@ export type RetryQueueOptions = {
 	checkIntervalMs?: number
 }
 
-/**
- * In-memory retry queue. Useful for transient send/media failures; durable
- * outbox workloads should use the SQLite/Redis/Postgres scheduled stores.
- */
 export class RetryQueue<T = unknown> {
 	private readonly tasks = new Map<string, RetryTask<T>>()
 	private timer?: NodeJS.Timeout
@@ -205,7 +198,6 @@ export class RetryQueue<T = unknown> {
 		this.start()
 	}
 
-	/** Waits for the next due task. Mostly useful for tests and deterministic runners. */
 	async drain(): Promise<void> {
 		while (this.tasks.size > 0) {
 			const next = Math.min(...Array.from(this.tasks.values()).map(task => task.nextAt))
@@ -214,7 +206,10 @@ export class RetryQueue<T = unknown> {
 				await this.sleep(wait)
 			}
 
-			await this.processOnce()
+			const processed = await this.processOnce()
+			if (processed === 0 && this.tasks.size > 0) {
+				await this.sleep(Math.min(this.checkIntervalMs, 25))
+			}
 		}
 	}
 }
