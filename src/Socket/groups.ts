@@ -22,11 +22,11 @@ type GroupMetadataCacheEntry = { data: GroupMetadata; ts: number }
 export const makeGroupsSocket = (config: SocketConfig) => {
 	const sock = makeChatsSocket(config)
 	const { authState, ev, query, upsertMessage, signalRepository } = sock
-	const { cachedGroupMetadata, groupCacheTTL, refreshGroupOnParticipantsUpdate, logger } = config
+	const { cachedGroupMetadata, groupCacheTTL, groupCacheMax, refreshGroupOnParticipantsUpdate, logger } = config
 
 	const cacheTTL = groupCacheTTL > 0 ? groupCacheTTL : 5 * 60 * 1000
 	const groupMetadataCache = new LRUCache<string, GroupMetadataCacheEntry>({
-		max: 500,
+		max: groupCacheMax > 0 ? Math.floor(groupCacheMax) : 500,
 		ttl: cacheTTL,
 		updateAgeOnGet: false
 	})
@@ -587,10 +587,3 @@ export const extractGroupMetadata = (result: BinaryNode, lidMapping?: LIDMapping
 }
 
 export type GroupsSocket = ReturnType<typeof makeGroupsSocket>
-
-
-
-
-
-
-							
