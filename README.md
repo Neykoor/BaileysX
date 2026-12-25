@@ -215,6 +215,14 @@ sock.getHealth()
 sock.getMetrics()
 ```
 
+### Caché de metadata de grupos
+
+El socket guarda la metadata de grupos en un LRU con `groupCacheTTL` (5 min por defecto) y `groupCacheMax` (500 grupos por defecto). Si tu bot está en más grupos que ese tope, súbelo para evitar consultas repetidas a WhatsApp.
+
+```ts
+const sock = makeWASocket({ auth: state, groupCacheMax: 2000 })
+```
+
 ### Caché de descargas de media
 
 ```ts
