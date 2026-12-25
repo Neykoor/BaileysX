@@ -96,7 +96,8 @@ export const makeMediaCache = (opts: MediaCacheOptions = {}) => {
 		download,
 		has,
 		clear,
-		size: () => cache.size
+		size: () => cache.size,
+		bytes: () => cache.calculatedSize
 	}
 }
 
